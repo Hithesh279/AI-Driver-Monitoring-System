@@ -158,6 +158,16 @@ ADVISORY_TABLE: Dict[str, Dict[str, Any]] = {
             "Check local highway emergency services if driver is unreachable.",
         ],
     },
+    "AUTO_EMERGENCY_SOS": {
+        "condition": "AUTO-SOS: Driver Unresponsive / Possible Collision Detected",
+        "severity": "CRITICAL",
+        "steps": [
+            "Automatic zero-touch SOS triggered after no response to the 15-second voice check.",
+            "Driver and/or passenger may be unconscious or unable to reach the SOS button.",
+            "Attempt to call the driver/passenger immediately; if unanswered, alert emergency services.",
+            "Use the live GPS coordinates and Google Maps turn-by-turn link below to locate the vehicle.",
+        ],
+    },
     "DEFAULT": {
         "condition": "General safe-driving reminder",
         "severity": "LOW",

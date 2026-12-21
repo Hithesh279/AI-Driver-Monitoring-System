@@ -84,12 +84,12 @@ DISTRACTION_TIME_SEC = 1.5   # Continuous off-road attention duration triggering
 # ----------------------------------------------------------------------
 # 5. YOLOv8 Object Detection (Cell Phone)
 # ----------------------------------------------------------------------
-YOLO_MODEL_NAME = "yolov8n.pt"  # Lightweight nano model
+YOLO_MODEL_NAME = str(BASE_DIR / "yolov8n.pt")  # Lightweight nano model with absolute path
 YOLO_PHONE_CLASS_ID = 67        # COCO class index for 'cell phone'
 YOLO_BOTTLE_CLASS_ID = 39       # COCO class index for 'bottle' (drinking-while-driving)
-YOLO_CONF_THRESHOLD = 0.25       # Lowered from 0.40 — catches tilted/partly-occluded phones (near ear) too
-YOLO_INFER_IMGSZ = 448           # Raised from 320 — better recall on small/rotated objects
-YOLO_FRAME_INTERVAL = 3          # Raised sampling rate (was 5) so a brief tilt doesn't get missed
+YOLO_CONF_THRESHOLD = 0.50       # 0.50 threshold reliably rejects ear/shadow false positives while detecting real phones (0.70-0.95)
+YOLO_INFER_IMGSZ = 640           # Full 640px native resolution preserves screen/device contours
+YOLO_FRAME_INTERVAL = 3          # Samples every 3rd frame (~10 inferences/sec) for optimal CPU load
 PHONE_HOLD_TIME_SEC = 1.0        # Sustained phone detection threshold
 BOTTLE_HOLD_TIME_SEC = 1.0       # Sustained bottle-near-face detection threshold
 
@@ -162,11 +162,29 @@ SAFE_HAVEN_SEARCH_RADIUS_KM = 15.0  # Search radius for emergency rest stops / h
 # ----------------------------------------------------------------------
 SMOOTHING_ALPHA = 0.65       # Exponential moving average filter coefficient (0.0=frozen, 1.0=raw)
 CALIBRATION_WINDOW_SEC = 2.0 # Calibration baseline acquisition duration
-PHONE_PROXIMITY_RATIO = 1.6  # Max distance from face center / bbox for driver phone classification
+PHONE_PROXIMITY_RATIO = 2.5  # Max distance from face center / bbox for driver phone classification
 
 # ----------------------------------------------------------------------
 # 13. Emotion & Stress Recognition Settings (PPT Module 03)
 # ----------------------------------------------------------------------
 STRESS_THRESHOLD = 0.50      # Stress index above this contributes to elevated risk
 EMOTION_FRAME_INTERVAL = 2   # Compute emotion every N frames for low CPU overhead
+
+# ----------------------------------------------------------------------
+# 14. Automatic Unresponsive / Crash Auto-SOS Settings
+# ----------------------------------------------------------------------
+AUTO_SOS_ENABLED = os.getenv("DMS_AUTO_SOS_ENABLED", "true").lower() == "true"
+AUTO_SOS_COUNTDOWN_SEC = 15.0          # Grace window before zero-touch SOS email dispatch
+AUTO_SOS_EYE_CLOSED_SEC = 8.0          # Continuous eye closure indicating unresponsiveness
+AUTO_SOS_SLUMP_SEC = 8.0               # Extreme pitch/roll slump duration
+AUTO_SOS_SLUMP_PITCH_DEG = 28.0        # Extreme forward/back head slump angle
+AUTO_SOS_SLUMP_ROLL_DEG = 35.0         # Extreme sideways head slump angle
+AUTO_SOS_FACE_LOSS_AFTER_MOTION_SEC = 5.0  # Face missing after vehicle was moving (>15 km/h)
+AUTO_SOS_MIN_MOTION_SPEED_KMH = 15.0   # Recent speed threshold to treat stop/face-loss as post-motion
+AUTO_SOS_MOTION_MEMORY_SEC = 15.0      # How long recent motion stays remembered after dropping to 0
+AUTO_SOS_DECEL_DROP_KMH = 30.0         # Sharp speed drop triggering possible-collision check
+AUTO_SOS_DECEL_WINDOW_SEC = 2.0        # Time window for sudden deceleration detection
+AUTO_SOS_IMPACT_DIFF_THRESHOLD = 55.0  # Mean grayscale frame-diff spike for violent camera shake
+AUTO_SOS_CONSCIOUS_RECOVERY_SEC = 2.0  # Eyes open + facing forward duration that auto-cancels countdown
+AUTO_SOS_DISPATCH_COOLDOWN_SEC = 60.0  # Cooldown between repeated auto-SOS dispatches
 

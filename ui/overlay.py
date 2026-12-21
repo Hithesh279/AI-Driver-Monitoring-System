@@ -20,7 +20,8 @@ def draw_hud_overlay(frame: np.ndarray,
                      distraction_data: Dict[str, Any],
                      phone_data: Dict[str, Any],
                      risk_data: Dict[str, Any],
-                     fps: float = 30.0) -> np.ndarray:
+                     fps: float = 30.0,
+                     auto_sos_data: Optional[Dict[str, Any]] = None) -> np.ndarray:
     """
     Renders telemetry, annotations, and visual safety badges onto the video frame.
     """
@@ -136,9 +137,14 @@ def draw_hud_overlay(frame: np.ndarray,
     # -------------------------------------------------------------
     # 5. Flashing Specific Alert Popup Banner (matching exact mistake)
     # -------------------------------------------------------------
-    if drowsiness_data.get("is_microsleep", False):
+    if auto_sos_data and auto_sos_data.get("active"):
+        rem = int(np.ceil(float(auto_sos_data.get("remaining_sec", 0.0))))
+        _draw_flashing_alert(overlay, f"AUTO-SOS IN {rem}s! ARE YOU OKAY? TAP CANCEL!", w, h)
+    elif auto_sos_data and auto_sos_data.get("dispatched"):
+        _draw_flashing_alert(overlay, "AUTO-SOS DISPATCHED! EMERGENCY CONTACTS NOTIFIED!", w, h)
+    elif drowsiness_data.get("is_microsleep", False):
         _draw_flashing_alert(overlay, "CRITICAL: EYES CLOSED! WAKE UP NOW!", w, h)
-    elif phone_data.get("is_phone_alert", False) or (phone_data.get("phone_detected", False) and phone_data.get("phone_duration_sec", 0.0) >= 0.5):
+    elif phone_data.get("is_phone_alert", False):
         _draw_flashing_alert(overlay, "DON'T USE THE PHONE! KEEP YOUR EYES ON THE ROAD!", w, h)
     elif phone_data.get("is_bottle_alert", False):
         _draw_flashing_alert(overlay, "ALERT: DRINKING DETECTED - PULL OVER SAFELY!", w, h)

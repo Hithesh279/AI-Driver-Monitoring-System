@@ -21,7 +21,9 @@ try:
         GOOGLE_MAPS_MAP_ID,
         GOOGLE_MAPS_ZOOM,
         MAPS_BREADCRUMB_LIMIT,
-        SAFE_HAVEN_SEARCH_RADIUS_KM
+        SAFE_HAVEN_SEARCH_RADIUS_KM,
+        AUTO_SOS_DECEL_DROP_KMH,
+        AUTO_SOS_DECEL_WINDOW_SEC,
     )
 except ImportError:
     from ..config import (
@@ -29,7 +31,9 @@ except ImportError:
         GOOGLE_MAPS_MAP_ID,
         GOOGLE_MAPS_ZOOM,
         MAPS_BREADCRUMB_LIMIT,
-        SAFE_HAVEN_SEARCH_RADIUS_KM
+        SAFE_HAVEN_SEARCH_RADIUS_KM,
+        AUTO_SOS_DECEL_DROP_KMH,
+        AUTO_SOS_DECEL_WINDOW_SEC,
     )
 
 
@@ -65,6 +69,9 @@ class GoogleMapsService:
         self.last_update_time = time.time()
         self.last_lat = None
         self.last_lon = None
+        self.speed_history: deque = deque(maxlen=120)
+        self.last_nonzero_speed_kmh = 0.0
+        self.last_motion_time: Optional[float] = None
         self._cached_havens: List[Dict[str, Any]] = []
         self._last_haven_lat = 0.0
         self._last_haven_lon = 0.0
@@ -127,6 +134,12 @@ class GoogleMapsService:
             self.last_lon = lon
             self.last_update_time = now
 
+            if self.current_speed_kmh > 0.0:
+                self.last_nonzero_speed_kmh = self.current_speed_kmh
+                self.last_motion_time = now
+            self.speed_history.append((now, self.current_speed_kmh))
+            sudden_decel = self._detect_sudden_deceleration_unlocked(now)
+
         return {
             "lat": lat,
             "lon": lon,
@@ -134,7 +147,42 @@ class GoogleMapsService:
             "is_stationary": self.is_stationary,
             "heading_deg": self.current_heading_deg,
             "breadcrumbs_count": len(self.breadcrumbs),
+            "sudden_deceleration": sudden_decel,
+            "last_nonzero_speed_kmh": round(self.last_nonzero_speed_kmh, 1),
         }
+
+    def _detect_sudden_deceleration_unlocked(
+        self,
+        now: float,
+        window_sec: float = AUTO_SOS_DECEL_WINDOW_SEC,
+        drop_threshold_kmh: float = AUTO_SOS_DECEL_DROP_KMH,
+    ) -> Dict[str, Any]:
+        """Checks whether vehicle speed dropped sharply within the recent rolling window."""
+        cutoff = now - window_sec
+        peak_speed = self.current_speed_kmh
+        for ts, spd in self.speed_history:
+            if ts >= cutoff and spd > peak_speed:
+                peak_speed = spd
+        drop = peak_speed - self.current_speed_kmh
+        detected = peak_speed >= drop_threshold_kmh and drop >= drop_threshold_kmh
+        return {
+            "detected": bool(detected),
+            "from_speed_kmh": round(float(peak_speed), 1),
+            "to_speed_kmh": round(float(self.current_speed_kmh), 1),
+            "drop_kmh": round(float(max(0.0, drop)), 1),
+            "window_sec": float(window_sec),
+        }
+
+    def detect_sudden_deceleration(
+        self,
+        window_sec: float = AUTO_SOS_DECEL_WINDOW_SEC,
+        drop_threshold_kmh: float = AUTO_SOS_DECEL_DROP_KMH,
+    ) -> Dict[str, Any]:
+        """Thread-safe check for a sharp speed drop within the recent rolling window."""
+        with self.lock:
+            return self._detect_sudden_deceleration_unlocked(
+                time.time(), window_sec=window_sec, drop_threshold_kmh=drop_threshold_kmh
+            )
 
     def get_breadcrumbs(self) -> List[List[float]]:
         with self.lock:

@@ -342,9 +342,11 @@ class RiskEngine:
         elif drowsiness_data.get("is_drowsy", False) or (drowsiness_data.get("is_eye_closed", False) and drowsiness_data.get("closure_duration_sec", 0.0) > 0.4):
             raw_score = max(raw_score, 0.75)
 
-        if phone_data.get("phone_detected", False) or phone_data.get("is_phone_alert", False):
+        if phone_data.get("is_phone_alert", False):
             raw_score = max(raw_score, 0.75)
-        elif phone_data.get("is_bottle_alert", False) or phone_data.get("bottle_detected", False):
+        elif phone_data.get("phone_detected", False) and phone_data.get("phone_duration_sec", 0.0) >= 0.5:
+            raw_score = max(raw_score, 0.55)
+        elif phone_data.get("is_bottle_alert", False):
             raw_score = max(raw_score, 0.52)
 
         if distraction_data.get("is_distracted", False) and phone_data.get("is_phone_alert", False):

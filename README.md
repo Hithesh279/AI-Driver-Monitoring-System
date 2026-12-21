@@ -17,7 +17,7 @@ Drowsy driving and smartphone distractions cause thousands of avoidable road acc
 - **Smart Passenger Filtering**: Uses the driver's 468-point facial boundary to ignore phones or bottles held by passengers.
 - **Smart Blink Suppression**: Distinguishes normal 200ms eye blinks from downward gaze, preventing false "looking down" alarms.
 - **Hybrid Risk Engine**: Fuses established computer vision formulas (Eye Aspect Ratio, 3D solvePnP) with a 50-tree Scikit-Learn Random Forest classifier for explainable safety scores.
-- **Emergency SOS & Safe Havens**: 1-click in-cabin SOS button speaks an emergency alert, emails live GPS coordinates with vehicle speed to safety contacts, and routes to nearby rest stops and hospitals via Google Maps.
+- **Emergency SOS & Zero-Touch Auto-SOS**: 1-click in-cabin SOS button **plus** automatic Crash / Unresponsive Auto-SOS with a 15-second voice challenge, conscious-recovery auto-cancel, live GPS coordinates, vehicle speed, and Google Maps Safe Haven routing.
 
 ---
 
@@ -66,10 +66,11 @@ Drowsy driving and smartphone distractions cause thousands of avoidable road acc
 │ ─────────────────────────── │                  │ ───────────────────────────── │
 │ • Offline Voice TTS Alerts  │                  │ • FastAPI MJPEG Video Stream  │
 │ • Emergency In-Cabin SOS    │                  │ • Real-Time WebSockets HUD    │
-│ • Dual-Recipient Email      │                  │ • Leaflet / Google Maps Route │
-│   (Driver & Passenger)      │                  │ • Safe Haven 1-Click Routing  │
-│ • Live Google Maps Nav Link │                  │ • SQLite DB (driver_logs.db)  │
-│ • Pre-written Safety Advice │                  │ • Daily/Weekly Scorecards     │
+│ • Zero-Touch Auto-SOS (15s) │                  │ • Leaflet / Google Maps Route │
+│ • Dual-Recipient Email      │                  │ • Safe Haven 1-Click Routing  │
+│   (Driver & Passenger)      │                  │ • SQLite DB (driver_logs.db)  │
+│ • Live Google Maps Nav Link │                  │ • Daily/Weekly Scorecards     │
+│ • Pre-written Safety Advice │                  │ • Sudden Decel / Impact Check │
 └─────────────────────────────┘                  └───────────────────────────────┘
 ```
 
@@ -92,6 +93,7 @@ AI-Driver Monitoring System/
 │   ├── maps_service.py       # Google Maps Platform service & Safe Haven finder
 │   ├── notifier.py           # Multi-part RFC 2046 email notifier (plain text + HTML)
 │   ├── advisory.py           # Safety recovery procedures & HTML sanitization
+│   ├── auto_sos.py           # Zero-touch Unresponsive / Crash Auto-SOS state machine
 │   └── report_generator.py   # Daily, Weekly, and Monthly driving scorecards
 ├── database/
 │   └── db_manager.py         # Thread-safe SQLite 3 database manager
@@ -107,7 +109,9 @@ AI-Driver Monitoring System/
 │       └── index.html        # Responsive web dashboard with interactive maps
 ├── tests/
 │   ├── test_advanced_features.py  # Maps, emotions, reports, and GPS tests
+│   ├── test_auto_sos.py           # Zero-touch Auto-SOS & sudden decel tests
 │   ├── test_metrics.py            # EAR, MAR, head pose & ML risk tests
+│   ├── test_phone_detector.py     # YOLOv8 phone detector & hold timer tests
 │   └── test_specific_alerts.py    # Voice phrases & distraction tests
 ├── .env.example              # Environment configuration template
 ├── config.py                 # Central configurations & calibrated thresholds
@@ -140,12 +144,12 @@ AI-Driver Monitoring System/
 - **Smart Blink Suppression**: Automatically suppresses downward gaze alerts while eyes are closed, eliminating false alarms from normal blinking.
 
 ### 3. Object Detection: Phone & Bottle (`core/phone_detector.py`)
-- **YOLOv8 Nano**: Runs a lightweight CPU model (`yolov8n.pt`) with test-time augmentation and 448px inference for high recall on tilted devices.
+- **YOLOv8 Nano**: Runs a lightweight CPU model (`yolov8n.pt`) at native 640px resolution (single-pass inference, `0.50` confidence threshold) for fast, accurate detection with minimal hallucinations.
 - **Dual Detection**:
   - `cell phone` (COCO class ID 67): Flags calls, texting, and screen interaction.
   - `bottle` (COCO class ID 39): Detects drinking while driving, advising the driver to pull over safely first.
-- **Passenger Filter**: Uses the driver's 468-point facial boundary to set an active interaction perimeter, ignoring devices in passenger seats.
-- **Hold Timers**: Requires `1.0s` sustained detection before alarming to avoid transient false positives.
+- **Passenger & False-Positive Filters**: Uses the driver's 468-point facial boundary (`2.5x` proximity ratio) to ignore passenger devices, plus bounding-box geometry checks and ear-landmark suppression to reject bare-ear/shadow false positives.
+- **Debounced Hold Timers**: Requires `1.0s` sustained detection before alarming, with a `0.5s` grace period to prevent flickering on brief motion blur.
 
 ### 4. Emotion & Stress Recognition (`core/emotion.py`)
 - **FACS Geometry**: Analyzes inner eyebrow compression (Corrugator supercilii contraction), eyebrow-to-eye spacing, and mouth curvature.
@@ -178,15 +182,27 @@ AI-Driver Monitoring System/
 | `MICROSLEEP_DROWSINESS` | *"Wake up! Eyes closed! Wake up immediately! Pull over safely, now."* |
 | `YAWNING_FATIGUE` | *"Yawning detected. You are getting tired. Consider taking a rest break."* |
 | `EMERGENCY_SOS` | *"Emergency SOS activated. Transmitting vehicle location and speed to safety contacts."* |
+| `AUTO_SOS_COUNTDOWN` | *"Possible emergency detected. Are you okay? Sending SOS in 15 seconds. Tap Cancel or look at the road to stop."* |
+| `AUTO_SOS_DISPATCHED` | *"No response received. Automatic emergency SOS dispatched with vehicle location and speed."* |
+| `AUTO_SOS_CANCELLED` | *"Emergency SOS cancelled. Stay safe and keep your eyes on the road."* |
 
 ### 7. GPS, Google Maps & Safe Havens (`core/gps.py`, `core/maps_service.py`)
 - **Authentic Telemetry**: Ingests genuine coordinates from browser Geolocation or GPS receivers. Filters out jitter under 3 meters so stationary vehicles report strictly $0.0\text{ km/h}$.
 - **Route Breadcrumbs**: Maintains a rolling history of up to 200 waypoints.
 - **Emergency Safe Havens**: Automatically finds nearby **Rest Areas**, **Fuel Stations**, **Cafes**, and **Hospitals** within 15 km with 1-click Google Maps navigation buttons.
 
-### 8. Trip Registration & Dual Emergency SOS (`core/notifier.py`, `ui/web_app.py`)
+### 8. Trip Registration, Manual SOS & Zero-Touch Auto-SOS (`core/auto_sos.py`, `core/notifier.py`, `ui/web_app.py`)
 - **Trip Registration**: Drivers or passengers can record their names, vehicle plate, and passenger emergency email before the trip.
 - **In-Cabin SOS Button**: Speaks an audible confirmation and sends an emergency email to both the fleet manager and passenger emergency contact with exact coordinates, speed, and a direct Google Maps rescue link.
+- **Automatic Unresponsive / Crash Auto-SOS**: Handles accidents where neither the driver nor passenger can press the SOS button:
+  - **Multi-Signal Triggers**:
+    - Prolonged continuous eye closure (`≥ 8s`).
+    - Severe head slump (extreme pitch `≥ 28°` or roll `≥ 35°` for `≥ 8s`).
+    - Driver face missing (`≥ 5s`) right after recent vehicle motion (`≥ 15 km/h` dropping to stopped).
+    - Sudden deceleration (`≥ 30 km/h` drop within `2s`), paired with OpenCV frame-diff camera-shake spike detection (`POSSIBLE_COLLISION`).
+  - **15-Second Voice Challenge & Cancel Window**: Plays a spoken *"Are you okay?"* countdown and shows a full-width **"I'M OKAY — CANCEL SOS"** banner on the dashboard. Aborts immediately if tapped **or** if the driver opens their eyes and faces forward for `2s` (conscious recovery).
+  - **Zero-Touch Auto-Dispatch**: If the 15-second countdown expires with no response, automatically dispatches the formal emergency email (bypassing `DMS_EMAIL_ONLY_ON_SOS`) with live GPS coordinates, Google Maps link, speed, and trigger reason, and logs `AUTO_EMERGENCY_SOS` to SQLite.
+  - **Desk Testing**: Click **`⏱️ Test: Auto-SOS`** on the dashboard (or `POST /api/emergency/auto_sos/test`) to test the full countdown, cancel, and auto-dispatch workflow safely.
 
 ---
 
@@ -265,13 +281,18 @@ cp .env.example .env
 | `MAR_THRESHOLD` | `0.45` | Mouth Aspect Ratio threshold for yawn detection |
 | `YAW_LIMIT_DEG` | `22.0°` | Head turned left/right threshold |
 | `PITCH_LIMIT_DEG` | `18.0°` | Head tilted up/down threshold |
-| `YOLO_CONF_THRESHOLD` | `0.25` | Confidence threshold for phone & bottle detection |
-| `PHONE_PROXIMITY_RATIO` | `1.6` | Driver face proximity multiplier for passenger filtering |
+| `YOLO_CONF_THRESHOLD` | `0.50` | Confidence threshold for phone & bottle detection |
+| `YOLO_INFER_IMGSZ` | `640` | Native YOLOv8 inference resolution |
+| `PHONE_PROXIMITY_RATIO` | `2.5` | Driver face proximity multiplier for passenger filtering |
+| `DMS_AUTO_SOS_ENABLED` | `true` | Enables zero-touch Unresponsive / Crash Auto-SOS |
+| `AUTO_SOS_COUNTDOWN_SEC` | `15.0` | Voice challenge & cancel grace window before Auto-SOS dispatch |
+| `AUTO_SOS_EYE_CLOSED_SEC` | `8.0` | Continuous eye closure triggering Auto-SOS check |
+| `AUTO_SOS_DECEL_DROP_KMH` | `30.0` | Sharp speed drop (within `2.0s`) triggering possible-collision check |
 | `DMS_VOICE_ENABLED` | `true` | Enables offline OS speech warnings |
 | `DMS_EMAIL_ENABLED` | `false` | Enables SMTP emergency emails (`true` / `false`) |
 | `DMS_SMTP_USER` | `""` | Sender email address |
 | `DMS_SMTP_PASSWORD` | `""` | 16-character Gmail App Password |
-| `DMS_EMAIL_ONLY_ON_SOS`| `true` | Restricts email dispatches strictly to SOS triggers |
+| `DMS_EMAIL_ONLY_ON_SOS`| `true` | Restricts email dispatches strictly to manual SOS & confirmed Auto-SOS |
 | `GOOGLE_MAPS_API_KEY` | `""` | Optional Google Maps API key (Leaflet used if blank) |
 
 ---
@@ -286,6 +307,9 @@ cp .env.example .env
 | `POST` | `/api/trip/start` | Registers driver, passenger, and emergency contact for the trip |
 | `GET` | `/api/trip/current` | Returns active trip details |
 | `POST` | `/api/emergency/sos` | In-cabin SOS button trigger (spoken alert + emergency email) |
+| `GET` | `/api/emergency/auto_sos/status` | Returns current zero-touch Auto-SOS monitor state & countdown |
+| `POST` | `/api/emergency/auto_sos/cancel` | Cancels active Auto-SOS countdown / dismisses alert |
+| `POST` | `/api/emergency/auto_sos/test` | Starts a test 15-second Auto-SOS countdown |
 | `POST` | `/api/test_alert` | Manually triggers a test alert cycle |
 | `POST` | `/api/calibrate_driver` | Calibrates resting driver baseline |
 | `GET` | `/api/session/history` | Fetches recent telemetry logs and incident alerts |
@@ -316,12 +340,14 @@ Or open `http://localhost:8000/api/reports_view/html` in your browser for a form
 
 ## 🧪 Testing
 
-The repository includes a comprehensive 20-test automated test suite:
+The repository includes an automated **30-test** pytest suite covering all core and Auto-SOS features:
 
 ```bash
-python -m pytest tests/ -v
+python -m pytest tests/test_advanced_features.py tests/test_auto_sos.py tests/test_metrics.py tests/test_phone_detector.py tests/test_specific_alerts.py -v
 ```
 
+- **`tests/test_auto_sos.py`**: Tests prolonged eye closure, severe head slump, post-motion face loss, sudden deceleration + impact shake, conscious recovery auto-cancel, manual cancel grace, dispatch cooldown, and HUD rendering.
+- **`tests/test_phone_detector.py`**: Validates YOLOv8 model loading, blank frame handling, and debounced hold timer grace periods.
 - **`tests/test_advanced_features.py`**: Validates Haversine distance, Google Maps breadcrumbs, Safe Haven lookups, emotion recognition, report generation, stationary GPS zeroing, and emergency SOS email formatting.
 - **`tests/test_metrics.py`**: Verifies EAR and MAR formulas, risk score bounding $[0.0, 1.0]$, head pose variance, and Random Forest risk predictions.
 - **`tests/test_specific_alerts.py`**: Ensures all directional voice phrases exist and tests distraction classification logic.

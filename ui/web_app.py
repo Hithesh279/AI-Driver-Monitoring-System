@@ -37,6 +37,7 @@ from core.notifier import EmailNotifier
 from core.emotion import EmotionDetector
 from core.maps_service import GoogleMapsService
 from core.report_generator import ReportGenerator
+from core.auto_sos import AutoSOSMonitor
 from ui.overlay import draw_hud_overlay
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
@@ -69,6 +70,7 @@ class DriverSystemPipeline:
         self.report_generator = ReportGenerator(self.db)
         self.voice = VoiceAlerter()
         self.email_notifier = EmailNotifier()
+        self.auto_sos_monitor = AutoSOSMonitor()
 
         self.latest_jpeg = None
         self.latest_landmarks: Optional[List[Tuple[int, int]]] = None
@@ -181,11 +183,30 @@ class DriverSystemPipeline:
 
         # 6. GPS Positioning & Google Maps Platform tracking
         gps_pos = self.gps.get_location()
-        map_telemetry = self.maps_service.update_position(gps_pos["lat"], gps_pos["lon"])
+        if gps_pos.get("is_live_device"):
+            map_telemetry = self.maps_service.update_position(
+                gps_pos["lat"],
+                gps_pos["lon"],
+                reported_speed_kmh=gps_pos.get("speed_kmh"),
+                reported_heading=gps_pos.get("heading_deg"),
+            )
+        else:
+            map_telemetry = self.maps_service.update_position(gps_pos["lat"], gps_pos["lon"])
+
+        # 6b. Automatic Unresponsive / Crash Auto-SOS Evaluation
+        auto_sos_status = self.auto_sos_monitor.update(
+            frame=frame,
+            landmarks=landmarks,
+            drowsiness_data=drowsiness_data,
+            distraction_data=distraction_data,
+            map_telemetry=map_telemetry,
+            now=current_time,
+        )
 
         # 7. Draw the HUD overlay for the live video feed
         rendered_frame = draw_hud_overlay(
-            frame, landmarks, drowsiness_data, distraction_data, phone_data, risk_data, fps=avg_fps
+            frame, landmarks, drowsiness_data, distraction_data, phone_data, risk_data,
+            fps=avg_fps, auto_sos_data=auto_sos_status
         )
 
         encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
@@ -231,6 +252,7 @@ class DriverSystemPipeline:
             "breadcrumbs": self.maps_service.get_breadcrumbs(),
             "nearby_havens": self.maps_service.find_nearby_safe_havens(gps_pos["lat"], gps_pos["lon"]),
             "trip": self.current_trip,
+            "auto_sos": auto_sos_status,
         }
         self.latest_telemetry = telemetry
 
@@ -396,9 +418,128 @@ class DriverSystemPipeline:
             if alert_type not in active_alerts:
                 del self.active_alert_start_times[alert_type]
 
+        # Handle Auto-SOS voice challenge, conscious recovery cancel, and zero-touch dispatch
+        if auto_sos_status.get("should_announce"):
+            self.voice.speak(
+                ALERT_PHRASES.get(
+                    "AUTO_SOS_COUNTDOWN",
+                    "Possible emergency detected. Are you okay? Sending SOS in 15 seconds. Tap Cancel or look at the road to stop."
+                ),
+                key="AUTO_SOS_COUNTDOWN",
+                cooldown=0,
+            )
+        elif auto_sos_status.get("auto_cancelled"):
+            self.voice.speak(
+                ALERT_PHRASES.get(
+                    "AUTO_SOS_CANCELLED",
+                    "Emergency SOS cancelled. Stay safe and keep your eyes on the road."
+                ),
+                key="AUTO_SOS_CANCELLED",
+                cooldown=0,
+            )
+        elif auto_sos_status.get("should_dispatch"):
+            trigger_reason = auto_sos_status.get("trigger_reason", "Driver unresponsive after voice check")
+            self.dispatch_sos_alert(
+                alert_type="AUTO_EMERGENCY_SOS",
+                reason_text=f"AUTO-SOS: Driver Unresponsive / Possible Collision ({trigger_reason})",
+                telemetry_override=telemetry,
+                voice_key="AUTO_SOS_DISPATCHED",
+                subject_prefix="🚨 [AUTO-SOS] Driver Unresponsive / Possible Collision",
+                log_details=f"Zero-Touch Auto-SOS Triggered: {trigger_reason}",
+            )
+
+        if auto_sos_status.get("active") or auto_sos_status.get("dispatched"):
+            advisories.insert(0, get_advisory("AUTO_EMERGENCY_SOS", "Critical"))
+
         telemetry["advisories"] = advisories
         telemetry["advisory"] = advisories[0] if advisories else None
         return rendered_frame
+
+    def dispatch_sos_alert(
+        self,
+        alert_type: str = "EMERGENCY_SOS",
+        reason_text: Optional[str] = None,
+        telemetry_override: Optional[Dict[str, Any]] = None,
+        voice_key: str = "EMERGENCY_SOS",
+        subject_prefix: str = "🚨 [CRITICAL SOS] Emergency Distress Button Activated",
+        log_details: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Shared SOS emergency dispatch used by both the manual SOS button and
+        zero-touch Auto-SOS (always bypasses EMAIL_ONLY_ON_SOS).
+        """
+        telemetry = telemetry_override if telemetry_override is not None else self.latest_telemetry
+        gps_pos = telemetry.get("gps", self.gps.get_location())
+        speed = float(telemetry.get("speed_kmh", 0.0))
+        advisory = get_advisory(alert_type, "Critical")
+        final_reason = reason_text or advisory["condition"]
+
+        self.voice.speak(
+            ALERT_PHRASES.get(
+                voice_key,
+                "Emergency SOS activated. Transmitting vehicle location and speed to safety contacts."
+            ),
+            key=voice_key,
+            cooldown=0,
+        )
+
+        recipients: List[str] = []
+        passenger_email = (self.current_trip.get("passenger_emergency_email") or "").strip()
+        if passenger_email and "@" in passenger_email:
+            recipients.append(passenger_email)
+        for dr in self.email_notifier.default_recipients:
+            if dr not in recipients:
+                recipients.append(dr)
+
+        subject = (
+            f"{subject_prefix} — "
+            f"Speed: {speed:.1f} km/h, Location: Lat {gps_pos['lat']:.4f}, Lon {gps_pos['lon']:.4f}"
+        )
+        email_body = format_email_body(
+            advisory=advisory,
+            telemetry=telemetry,
+            gps=gps_pos,
+            reason=final_reason,
+            trip_details=self.current_trip,
+        )
+        email_text = format_email_text(
+            advisory=advisory,
+            telemetry=telemetry,
+            gps=gps_pos,
+            reason=final_reason,
+            trip_details=self.current_trip,
+        )
+
+        sent = self.email_notifier.send_alert(
+            subject=subject,
+            html_body=email_body,
+            text_body=email_text,
+            key=alert_type,
+            cooldown=0,
+            recipients=recipients,
+        )
+
+        details_str = log_details or f"{final_reason}. Speed: {speed:.1f} km/h. Location: {gps_pos['lat']:.5f}, {gps_pos['lon']:.5f}"
+        self.db.log_alert(
+            self.session_id,
+            time.time(),
+            alert_type,
+            "CRITICAL",
+            1.0,
+            details=details_str,
+        )
+
+        return {
+            "status": "success",
+            "alert_type": alert_type,
+            "message": "Emergency SOS alert dispatched immediately to passenger emergency safety contact.",
+            "email_sent": sent,
+            "email_enabled": self.email_notifier.enabled,
+            "gps": gps_pos,
+            "speed_kmh": speed,
+            "reason": final_reason,
+            "recipients": recipients,
+        }
 
 
 # Pipeline singleton, started on import
@@ -612,75 +753,49 @@ async def api_emergency_sos():
     Instantly transmits vehicle location, live speed, and distress reason
     to passenger emergency contact email, and issues immediate audible feedback.
     """
-    telemetry = pipeline.latest_telemetry
-    gps_pos = telemetry.get("gps", pipeline.gps.get_location())
-    speed = float(telemetry.get("speed_kmh", 0.0))
-    advisory = get_advisory("EMERGENCY_SOS", "Critical")
-    reason_text = "EMERGENCY SOS: In-cabin distress button manually triggered by driver"
+    return pipeline.dispatch_sos_alert(
+        alert_type="EMERGENCY_SOS",
+        reason_text="EMERGENCY SOS: In-cabin distress button manually triggered by driver",
+        voice_key="EMERGENCY_SOS",
+        subject_prefix="🚨 [CRITICAL SOS] Emergency Distress Button Activated",
+    )
 
-    # Immediate voice announcement
+
+@app.get("/api/emergency/auto_sos/status")
+async def api_auto_sos_status():
+    """Returns the current state of the zero-touch Automatic Auto-SOS monitor."""
+    return {"status": "success", "auto_sos": pipeline.auto_sos_monitor.get_status()}
+
+
+@app.post("/api/emergency/auto_sos/cancel")
+async def api_auto_sos_cancel():
+    """Cancels an active Auto-SOS countdown (driver/passenger confirmed okay)."""
+    res = pipeline.auto_sos_monitor.cancel(auto_recovered=False)
+    if res.get("cancelled"):
+        pipeline.voice.speak(
+            ALERT_PHRASES.get("AUTO_SOS_CANCELLED", "Emergency SOS cancelled. Stay safe."),
+            key="AUTO_SOS_CANCELLED",
+            cooldown=0,
+        )
+    return {"status": "success", "auto_sos": res}
+
+
+@app.post("/api/emergency/auto_sos/test")
+async def api_auto_sos_test():
+    """Starts a test 15-second Auto-SOS countdown to verify spoken challenge, cancel, and auto-dispatch."""
+    res = pipeline.auto_sos_monitor.start_countdown(
+        reason="Simulated unresponsive driver check (manual test)",
+        trigger_type="MANUAL_TEST",
+    )
     pipeline.voice.speak(
-        ALERT_PHRASES.get("EMERGENCY_SOS", "Emergency SOS activated. Transmitting vehicle location and speed to safety contacts."),
-        key="EMERGENCY_SOS",
-        cooldown=0
-    )
-
-    # Immediate email dispatch to passenger emergency contact
-    recipients = []
-    if pipeline.current_trip.get("passenger_emergency_email"):
-        recipients.append(pipeline.current_trip["passenger_emergency_email"])
-    for dr in pipeline.email_notifier.default_recipients:
-        if dr not in recipients:
-            recipients.append(dr)
-
-    subject = (
-        f"🚨 [CRITICAL SOS] Emergency Distress Button Activated — "
-        f"Speed: {speed:.1f} km/h, Location: Lat {gps_pos['lat']:.4f}, Lon {gps_pos['lon']:.4f}"
-    )
-    email_body = format_email_body(
-        advisory=advisory,
-        telemetry=telemetry,
-        gps=gps_pos,
-        reason=reason_text,
-        trip_details=pipeline.current_trip
-    )
-    email_text = format_email_text(
-        advisory=advisory,
-        telemetry=telemetry,
-        gps=gps_pos,
-        reason=reason_text,
-        trip_details=pipeline.current_trip
-    )
-
-    sent = pipeline.email_notifier.send_alert(
-        subject=subject,
-        html_body=email_body,
-        text_body=email_text,
-        key="EMERGENCY_SOS",
+        ALERT_PHRASES.get(
+            "AUTO_SOS_COUNTDOWN",
+            "Possible emergency detected. Are you okay? Sending SOS in 15 seconds. Tap Cancel or look at the road to stop."
+        ),
+        key="AUTO_SOS_COUNTDOWN",
         cooldown=0,
-        recipients=recipients
     )
-
-    # Log to incident database
-    pipeline.db.log_alert(
-        pipeline.session_id,
-        time.time(),
-        "EMERGENCY_SOS",
-        "CRITICAL",
-        1.0,
-        details=f"Manual SOS Triggered. Speed: {speed:.1f} km/h. Location: {gps_pos['lat']:.5f}, {gps_pos['lon']:.5f}"
-    )
-
-    return {
-        "status": "success",
-        "message": "Emergency SOS alert dispatched immediately to passenger emergency safety contact.",
-        "email_sent": sent,
-        "email_enabled": pipeline.email_notifier.enabled,
-        "gps": gps_pos,
-        "speed_kmh": speed,
-        "reason": reason_text,
-        "recipients": recipients
-    }
+    return {"status": "success", "auto_sos": res}
 
 
 @app.get("/api/session/history")

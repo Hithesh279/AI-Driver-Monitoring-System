@@ -112,4 +112,7 @@ ALERT_PHRASES = {
 
     # Emergency Services
     "EMERGENCY_SOS": "Emergency SOS activated. Transmitting vehicle location and speed to safety contacts.",
+    "AUTO_SOS_COUNTDOWN": "Possible emergency detected. Are you okay? Sending SOS in 15 seconds. Tap Cancel or look at the road to stop.",
+    "AUTO_SOS_DISPATCHED": "No response received. Automatic emergency SOS dispatched with vehicle location and speed.",
+    "AUTO_SOS_CANCELLED": "Emergency SOS cancelled. Stay safe and keep your eyes on the road.",
 }
